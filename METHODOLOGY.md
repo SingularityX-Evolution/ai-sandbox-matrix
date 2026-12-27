@@ -7,7 +7,7 @@ This document defines the exact test harnesses, hardware prerequisites, measurem
 1. **Strict Separation of Simulated vs. Hardware Evidence:** Synthetic/stub runs (`--mode simulated`) validate JSON schemas and percentile math only and must **never** be cited as performance benchmarks. Published numbers require `measurement_mode: "hardware"` and `is_hardware_measurement: true`.
 2. **VM Readiness Timing & Boundary Disclosure:** Startup latency is measured through guest readiness (running VM with confirmed boot ID / readiness check), **not** just hypervisor process spawn time. In the 2026-12-27 hardware archive ([`docs/benchmarks/v0.2-hardware/`](https://github.com/SingularityX-Evolution/hybridbox/tree/main/docs/benchmarks/v0.2-hardware)), the harness timed local Go runtime adapter calls (`Create` / `ClaimWarmVM`) sequentially with `N = 3` samples per path on shared hosts (excluding control-plane API and client round-trip); this boundary is stated alongside every published number.
 3. **Unrounded Threshold Evaluation:** All pass/fail gates (p50 reduction, p95 claim latency, FastCDC upload ratio) are evaluated on unrounded floating-point statistics.
-4. **Transparent Failure Modes:** If a capability has a runtime boundary (for example, `v0.2.0` creator-side public web egress applying only to Apple Silicon Mac `mac-vz` nodes), the benchmark explicitly scopes the test to supported runtimes rather than extrapolating.
+4. **Transparent Failure Modes & Runtime Boundaries:** If a capability has a runtime boundary or stretch-target miss (for example, Linux Firecracker host NAT routing remaining disabled even with `v0.3.0` tunnel-only creator public web egress, or Linux warm claims missing the `500 ms` stretch target), the benchmark explicitly scopes the test and reports every caveat rather than extrapolating.
 
 ---
 
@@ -26,7 +26,7 @@ This document defines the exact test harnesses, hardware prerequisites, measurem
 - **Reference Test Host:** `Apple M3 Ultra, arm64, 32 logical CPUs, 512 GiB RAM, macOS 15.6.1, APFS, Lima 2.2.1 (Apple Virtualization)`
 
 ### 3. Software Toolchain
-- Hybridbox commit/tag: runtime source `60026068` (merged on `origin/main` at `9757f6b0`, PR #48, measured `2026-12-27`, `v0.2.0`+)
+- Hybridbox release / measured commit: [`v0.3.0`](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.0) (M2 hardware suite measured `2026-12-27` on runtime source `60026068`, merged on `origin/main` at `9757f6b0`, PR #48)
 - Go `1.27.2`, Python `3.12+`
 - Pinned Ubuntu 24.04 LTS developer base image (`images/manifest.json` / `images/dev-toolchain.json`) with pre-installed verified `sbx-guest-helper`
 
@@ -49,7 +49,7 @@ Three creation paths are benchmarked on identical offline guest specifications (
 ### Reproduction Commands
 
 ```sh
-# Tested against Hybridbox v0.2.0+ / 9757f6b0 (runtime source 60026068)
+# Verified on hbx v0.3.0 (M2 hardware archive: 9757f6b0 / runtime source 60026068)
 # 1. Inspect local simulated harness schema (never publish simulated numbers)
 python3 scripts/benchmarks/m2_benchmark.py --mode simulated --format markdown
 
@@ -86,7 +86,7 @@ done
 ### Reproduction Commands
 
 ```sh
-# Tested against Hybridbox v0.2.0+ / 9757f6b0 (runtime source 60026068)
+# Verified on hbx v0.3.0 (M2 hardware archive: 9757f6b0 / runtime source 60026068)
 hbx snapshot create "$SANDBOX_ID" --name bench-base --wait --json
 # ... apply deterministic 5% mutation inside /workspace ...
 hbx snapshot create "$SANDBOX_ID" --name bench-incr-5pct --wait --json
@@ -112,7 +112,7 @@ hbx snapshot create "$SANDBOX_ID" --name bench-incr-5pct --wait --json
 ### Reproduction Commands
 
 ```sh
-# Tested against Hybridbox v0.2.0+ / 9757f6b0 (runtime source 60026068)
+# Verified on hbx v0.3.0 (M2 hardware archive: 9757f6b0 / runtime source 60026068)
 python3 scripts/acceptance/m2_cross_platform_snapshot.py --help
 # Run end-to-end cross-platform restore:
 hbx create mac-restored --egress offline --node "$MAC_NODE_ID" \
@@ -124,19 +124,19 @@ hbx create mac-restored --egress offline --node "$MAC_NODE_ID" \
 
 ---
 
-## Track 4: Creator-Side Egress `<1s` Fail-Closed Verification (Mac Nodes Only)
+## Track 4: Creator-Side Egress `<1s` Fail-Closed Verification (Linux Firecracker & Mac Nodes)
 
 ### Scope Boundary
-In Hybridbox `v0.2.0`, creator-side public web egress is supported on **Apple Silicon Mac (`mac-vz`) nodes only**. Linux Firecracker nodes do not support creator-side public web egress in `v0.2.0` and explicitly reject host-NAT bypass combinations (`400 unsafe_egress`).
+In Hybridbox [`v0.3.0`](https://github.com/SingularityX-Evolution/hybridbox/releases/tag/v0.3.0), sandbox creation and restore require an explicit egress mode (`--egress creator | clash | relay | offline`), and creator-side public web egress (`egress_mode: "creator"`, `proxy_public_web: true`) is supported on **both Linux Firecracker (`linux-firecracker`) and Apple Silicon Mac (`mac-vz`) nodes** via `hbx daemon`. Firecracker supports tunnel-only public TCP 80/443 access; Linux host NAT routing remains disabled and unsafe host-NAT combinations are rejected with `400 unsafe_egress`. Transparent interception and UDP are out of scope.
 
 ### What Is Measured
 1. Start `hbx daemon --node creator-laptop --derp-map <url> --upstream-file ~/.hybridbox/upstream.txt` (mode `0600`) on a creator workstation.
-2. Bind a Mac-node sandbox to `egress_mode: "creator"` and establish an active outbound HTTPS stream through `127.0.0.1:3128`.
+2. Create a Linux Firecracker or Mac-node sandbox with explicit creator egress (`hbx create web --node "$COMPUTE" --egress creator --egress-node creator-laptop`, or `--egress clash` / `--egress relay` for a managed relay) and establish an active outbound HTTPS stream through `127.0.0.1:3128` (HTTP CONNECT or SOCKS5).
 3. Terminate `hbx daemon` abruptly (`SIGKILL`) or drop its control-plane network link.
 4. Measure wall-clock time until the active stream inside the guest fails closed and subsequent requests fail without falling back to the compute node's internet connection.
 
 ### Expected Bound & Verification Status
-- **Control-Plane Constants (`internal/egress/daemon.go:58-59`):** `HeartbeatInterval = 200ms`, `NodeTimeout = 650ms`, grant check timeout `240ms`, monotonic `TargetLeaseEpoch`.
+- **Control-Plane Constants (`internal/egress/daemon.go:68-71`):** `HeartbeatInterval = 200ms`, `NodeTimeout = 650ms`, grant check timeout `400ms`, monotonic `TargetLeaseEpoch`.
 - **Verification Status:** Enforced by lease constants and verified by automated unit/integration tests (`go test ./internal/egress ./internal/control`) with zero fallback to compute node egress; live multi-host wall-clock cut-off was not separately timed in the 2026-12-27 M2 hardware archive and remains pending a dedicated multi-host capture.
 
 ---
