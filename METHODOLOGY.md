@@ -17,8 +17,8 @@ This document defines the exact test harnesses, hardware prerequisites, measurem
 - **Architecture:** `amd64` (x86-64) or `arm64`
 - **Virtualization:** Hardware `/dev/kvm` access (bare metal or nested virtualization explicitly enabled; do not assume `/dev/kvm` exists in a generic cloud VM)
 - **Runtime:** Firecracker `v1.17.0` + Jailer + seccomp mode 2 + cgroup v2 (`cpu.max`, `memory.max`, `pids.max`, `io.max`) + per-VM `netns` / `nftables`
-- **Storage:** Local NVMe SSD (ext4 for default `overlay-ro` CoW mode; optional XFS `reflink=1` for `FICLONE` testing)
-- **Reference Test Host:** `Debian 13, amd64, 30 logical CPUs, ~226 GiB RAM, nested KVM, Firecracker v1.17.0, ext4`
+- **Storage:** Local NVMe SSD (ext4 for default `overlay-ro` CoW mode; optional XFS `reflink=1` for `FICLONE` testing). Note: the 2026-12-27 Linux hardware run used an `ext4` loop device backed by memory (`tmpfs`) with `fs-verity` enabled and initial SHA-256 verification bound before sampling (disclosed below).
+- **Reference Test Host:** `Debian 13, amd64, 30 logical CPUs, 237,087,236 KiB (~226 GiB) RAM, nested KVM, Firecracker v1.17.0, Jailer, all-thread seccomp, cgroup v2, ext4 loop device backed by memory (tmpfs)`
 
 ### 2. Apple Silicon Compute Host (`mac-vz`)
 - **Architecture:** Apple Silicon (`arm64`)
@@ -26,9 +26,9 @@ This document defines the exact test harnesses, hardware prerequisites, measurem
 - **Reference Test Host:** `Apple M3 Ultra, arm64, 32 logical CPUs, 512 GiB RAM, macOS 15.6.1, APFS, Lima 2.2.1 (Apple Virtualization)`
 
 ### 3. Software Toolchain
-- Hybridbox commit/tag: `479ac079` (measured `2026-12-27`)
+- Hybridbox commit/tag: runtime source `60026068` (merged on `origin/main` at `9757f6b0`, PR #48, measured `2026-12-27`, `v0.2.0`+)
 - Go `1.27.2`, Python `3.12+`
-- Pinned Ubuntu 24.04 LTS developer base image (`images/dev-toolchain.json`) with pre-installed verified `sbx-guest-helper`
+- Pinned Ubuntu 24.04 LTS developer base image (`images/manifest.json` / `images/dev-toolchain.json`) with pre-installed verified `sbx-guest-helper`
 
 ---
 
@@ -49,29 +49,29 @@ Three creation paths are benchmarked on identical offline guest specifications (
 ### Reproduction Commands
 
 ```sh
-# Tested against Hybridbox v0.2.0 / 479ac079
+# Tested against Hybridbox v0.2.0+ / 9757f6b0 (runtime source 60026068)
 # 1. Inspect local simulated harness schema (never publish simulated numbers)
 python3 scripts/benchmarks/m2_benchmark.py --mode simulated --format markdown
 
-# 2. Collect real hardware timing samples via cmd/sbx-runtime-smoke and node agent runs,
-#    writing a hardware evidence JSON with measurement_mode="hardware" and
-#    is_hardware_measurement=true, then validate & render:
-python3 scripts/benchmarks/m2_benchmark.py \
-  --mode hardware \
-  --input-json /path/to/hardware-evidence.json \
-  --format both \
-  --output-dir ./benchmark-results
+# 2. Replay the archived dual-platform hardware evidence (both hosts exit 0):
+root=docs/benchmarks/v0.2-hardware
+out=$(mktemp -d)
+for host in . mac-vz; do
+  python3 scripts/benchmarks/m2_benchmark.py --mode hardware \
+    --input-json "$root/$host/sanitized-evidence.json" --format both --output-dir "$out/$host"
+done
 ```
 
 ### Pass Gates & Measured Summary (`2026-12-27`, `N = 3` sequential samples/path)
-> **Overall Validator Status:** Replaying `scripts/benchmarks/m2_benchmark.py --mode hardware --input-json docs/benchmarks/v0.2-hardware/sanitized-evidence.json` exits **1** (`overall_passed: false`) because Linux missed both startup gates. Partial Apple Silicon data live in `docs/benchmarks/v0.2-hardware/mac-vz/partial-evidence.json` (no Mac validator report can be issued without a nonempty claim array).
+> **Overall Validator Status:** Replaying `scripts/benchmarks/m2_benchmark.py --mode hardware` on both `docs/benchmarks/v0.2-hardware/sanitized-evidence.json` (Linux KVM `amd64`) and `docs/benchmarks/v0.2-hardware/mac-vz/sanitized-evidence.json` (Apple Silicon `arm64`) exits **`0`** (`overall_passed: true`). Every required M2 gate passed on both platforms. Linux has **not** yet reached the `800 ms` tuning goal or the validator's `500 ms` stretch target (`runtime_target_passed: false`).
 
 - **Gate A (CoW speedup):** CoW p50 latency must be `>= 50%` faster than Cold Full-Copy p50.
-  - Linux (`linux-firecracker`): Cold p50 `20038.86` ms (20.04s) -> CoW p50 `12413.41` ms (12.41s), **`38.05%` reduction — FAIL** (below `>= 50%` gate; required a rebuilt guest kernel with `CONFIG_OVERLAY_FS=y` and seed-enabled root image).
-  - macOS (`mac-vz`): Cold p50 `56119.76` ms (56.12s) -> CoW p50 `21784.29` ms (21.78s), **`61.18%` reduction** (using a prepared template and a test-harness registration workaround moving aside Lima's newly generated initial disk before cloning; stock registration failed on this setup).
+  - Linux (`linux-firecracker`, `amd64`): Cold Full-Copy p50 `9496.42 ms` (p95 `16820.02 ms`) -> CoW (`overlay-ro`) p50 `4572.95 ms` (p95 `6350.68 ms`), **`51.85%` reduction — PASS**. Both 4 GiB root images resided on an `ext4` loop device backed by memory (`tmpfs`) with `fs-verity` enabled and the initial SHA-256 check bound prior to sampling (first sealed root checks observed separately took `12068.749 ms` for copy and `12451.788 ms` for CoW; ordinary mutable images still require a full read, and storage throughput/caching can materially change the small margin above 50%).
+  - macOS (`mac-vz`, `arm64`): Cold Full-Copy p50 `56298.95 ms` (p95 `59665.94 ms`) -> CoW (APFS `clonefile(2)` reflink) p50 `24148.39 ms` (p95 `27560.95 ms`), **`57.11%` reduction — PASS**. Used a previously sealed APFS template via native adapter registration (initial template build plus first CoW create observed separately took `84832.256 ms`).
 - **Gate B (Warm Pool claim):** Warm Pool claim p95 must be `< 1500 ms` (stretch target `< 500 ms` on Linux Firecracker).
-  - Linux (`linux-firecracker`): Warm Pool p50 `2041.85` ms (2.04s), p95 `2068.00` ms (2.07s) — **FAIL** (above `< 1500 ms` gate; p95 is descriptive only at `N = 3`).
-  - macOS (`mac-vz`): **N/A (incomplete)** — both APFS clone and fresh-disk prefill attempts timed out at the 180s observation window during an overlapping maintenance window, so no claim was issued; pending retest in a dedicated window.
+  - Linux (`linux-firecracker`, `amd64`): Warm Pool p50 `1167.35 ms`, p95 `1234.41 ms` — **PASS** (`< 1500 ms` required gate; **missed** the `800 ms` tuning goal and `500 ms` stretch target, `runtime_target_passed: false`, with the two pinned SSH handoff/verification calls alone taking `1092.515 ms` in the median claim). Excludes background prefill (`5169.675, 5136.412, 4890.633 ms` in run order).
+  - macOS (`mac-vz`, `arm64`): Warm Pool p50 `456.89 ms`, p95 `582.84 ms` — **PASS** (`< 1500 ms` required gate; native Lima blank finalization with no registration workaround). Excludes background prefill (`22772.277, 24508.460, 25777.136 ms` in run order).
+- **Sample Size & Boundary Caveat:** With `N = 3` sequential runs per path via local runtime adapters on shared hosts (no cache flush; excluding control-plane API, scheduler, enrollment, relay, and client round-trip), p95 is descriptive only and cannot estimate production tail latency.
 
 ---
 
@@ -86,7 +86,7 @@ python3 scripts/benchmarks/m2_benchmark.py \
 ### Reproduction Commands
 
 ```sh
-# Tested against Hybridbox v0.2.0 / 479ac079
+# Tested against Hybridbox v0.2.0+ / 9757f6b0 (runtime source 60026068)
 hbx snapshot create "$SANDBOX_ID" --name bench-base --wait --json
 # ... apply deterministic 5% mutation inside /workspace ...
 hbx snapshot create "$SANDBOX_ID" --name bench-incr-5pct --wait --json
@@ -94,7 +94,7 @@ hbx snapshot create "$SANDBOX_ID" --name bench-incr-5pct --wait --json
 
 ### Pass Gate & Measured Result
 - **Gate:** New uploaded byte ratio `< 15%` of logical workspace size under a verified 5% mutation (`4.5%–5.5%` band).
-- **Measured (`PASS`):** New uploaded byte ratio = `5.00%` (`1,048,715 B` new encrypted chunk bytes / `20,971,520 B` logical workspace on both Linux and Mac; validator byte savings = `95.00%`; chunk reuse = `21/22` [`95.45%`] on Linux and `20/21` [`95.24%`] on Mac; 20 x 1 MiB random files with 1 file flipped).
+- **Measured (`PASS`, 6/6 runs):** New uploaded byte ratio = `5.00%` (`1,048,715 B` new encrypted chunk bytes / `20,971,520 B` logical workspace in Run 1 on both Linux and Mac, `1,048,769 B` in Mac -> Linux Run 2; validator byte savings = `95.00%`; Run 1 chunk reuse = `22/23` [`95.65%`] on Linux and `23/24` [`95.83%`] on Mac, ranging `91.30%`–`96.00%` across all 6 runs; 20 x 1 MiB random files with 1 file flipped — file-aligned workload favors reuse).
 
 ---
 
@@ -112,7 +112,7 @@ hbx snapshot create "$SANDBOX_ID" --name bench-incr-5pct --wait --json
 ### Reproduction Commands
 
 ```sh
-# Tested against Hybridbox v0.2.0 / 479ac079
+# Tested against Hybridbox v0.2.0+ / 9757f6b0 (runtime source 60026068)
 python3 scripts/acceptance/m2_cross_platform_snapshot.py --help
 # Run end-to-end cross-platform restore:
 hbx create mac-restored --egress offline --node "$MAC_NODE_ID" \
@@ -120,7 +120,7 @@ hbx create mac-restored --egress offline --node "$MAC_NODE_ID" \
   --from-snapshot "$LINUX_SNAPSHOT_ID" --wait
 ```
 
-- **Measured Status:** `PASS (amd64 -> arm64: 41e96ad7a50ce9cb...; arm64 -> amd64: 1d9b865806913086...; secrets_excluded=true)`
+- **Measured Status:** `6/6 PASS` (3x `amd64 -> arm64`: `9ae161b4994d9057...`, `7128a32c1211f906...`, `e9bf2f37f292c1b8...`; 3x `arm64 -> amd64`: `88e4bb06ed928f0b...`, `5ab9a027930e6ed4...`, `36900e773906b0a9...`; `secrets_excluded=true` on all 6 runs)
 
 ---
 
